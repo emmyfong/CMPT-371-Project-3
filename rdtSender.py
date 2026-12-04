@@ -105,8 +105,12 @@ class Sender:
                         segment.traceDrop(int.from_bytes(data[4:8], "big"), invalid_reason)
                     else:
                         seg = RDTSegment.unpack(data)
+                        
+                        segment.traceRecv(seg, self.buffer.base, self.buffer.next, self.buffer.freeSlots())
 
                         if seg.isAck:
+                            self.buffer.setLimit(min(config.WINDOW, seg.rcvWin))
+                            segment.traceRecv(seg, self.buffer.base, self.buffer.next, self.buffer.limit)
                             base, nxt = self.buffer.base, self.buffer.next
                             # If n = ackNum is within [base, next), markAcked base through ackNum
                             n = base + (seg.ackNum - base) % segment.space() # convert numAck to logical
@@ -128,7 +132,7 @@ class Sender:
                         segment.traceTimeout(self.buffer.get(base).seqNum, base, nxt)
                         for i in range(base, nxt):
                             self.sock.sendto(self.buffer.get(i).pack(), self.channelAddr) # retransmit
-                            segment.traceSend(self.buffer.get(i), base, nxt, config.WINDOW)
+                            segment.traceSend(self.buffer.get(i), base, nxt, self.buffer.limit)
                         with self.lock:
                             self.deadline = time.monotonic() + config.RTO_INIT
 
@@ -155,12 +159,19 @@ class Sender:
             payload=payload
         )
 
-        accepted = self.buffer.putNext(seg)
-        if not accepted:
-            return False
+        accepted = self.buffer.putNext(seg, timeout=config.PERSIST)
+        while not accepted:
+            if self.buffer.closed:
+                return False
+            if self.buffer.outstanding() == 0:
+                #no ACK is coming -> probe
+                accepted = self.buffer.putNext(seg, force=True)
+            else:
+                #no ACK or timeout still pending
+                accepted = self.buffer.putNext(seg, timeout=config.PERSIST) 
 
         self.sock.sendto(seg.pack(), self.channelAddr)
-        segment.traceSend(seg, self.buffer.base, self.buffer.next, config.WINDOW)
+        segment.traceSend(seg, self.buffer.base, self.buffer.next, self.buffer.limit)
 
         with self.lock:
             if self.deadline is None:
