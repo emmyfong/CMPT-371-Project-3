@@ -91,6 +91,8 @@ class Receiver:
                     segment.traceDrop(int.from_bytes(data[0:4], "big"), invalid_reason)
                 else: # validated
                     seg = RDTSegment.unpack(data)
+                    segment.traceRecv(seg, self.buffer.base, self.buffer.next, self.buffer.freeSlots())
+                    
                     # A valid segment with seqNum == rcvBase: deliver the payload, 
                     # advance rcvBase,
                     rcvBase = self.buffer.firstEmpty()

@@ -105,8 +105,6 @@ class Sender:
                         segment.traceDrop(int.from_bytes(data[4:8], "big"), invalid_reason)
                     else:
                         seg = RDTSegment.unpack(data)
-                        
-                        segment.traceRecv(seg, self.buffer.base, self.buffer.next, self.buffer.freeSlots())
 
                         if seg.isAck:
                             self.buffer.setLimit(min(config.WINDOW, seg.rcvWin))
@@ -170,8 +168,9 @@ class Sender:
                 #no ACK or timeout still pending
                 accepted = self.buffer.putNext(seg, timeout=config.PERSIST) 
 
+        base, nxt, win = self.buffer.base, self.buffer.next, self.buffer.limit
         self.sock.sendto(seg.pack(), self.channelAddr)
-        segment.traceSend(seg, self.buffer.base, self.buffer.next, self.buffer.limit)
+        segment.traceSend(seg, base, nxt, win)
 
         with self.lock:
             if self.deadline is None:
