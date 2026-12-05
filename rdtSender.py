@@ -157,6 +157,11 @@ class Sender:
                         segment.traceSend(self.fin, base, nxt, self.buffer.limit)
                         with self.lock:
                             self.deadline = time.monotonic() + config.RTO_INIT
+                    else:
+                        #nothing to resend -> stop timer
+                        with self.lock:
+                            if not self.buffer.outstanding():
+                                self.deadline = None
 
 
         self.sock.settimeout(0.005)
