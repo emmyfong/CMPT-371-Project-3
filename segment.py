@@ -175,7 +175,13 @@ def windowLimit(protocol):
     and the other needs half of it. Work out which, and why, before you write
     this: the reason is a question you will be asked.
     """
-    raise NotImplementedError
+    
+    if protocol == "sr":
+        return 1 << (config.SEQ_BITS - 1)
+    # if protocol == "gbn":
+    return (1 << config.SEQ_BITS) - 1
+    
+    # raise NotImplementedError
 
 
 # --- GIVEN WINDOW CHECK - do not modify ---
@@ -325,12 +331,14 @@ class RdtBuffer:
         it, notify_all, release.
         """
         with self.cv:
-            segment = self.cv.wait_for( # block until there is a segment
-                lambda: self.next - self.base > 0 or self.closed,
+            self.cv.wait_for( # block until there is a segment or closed
+                lambda: self.slots[self.base % self.size] is not None or self.closed,
                 timeout)
-            if self.next == self.base:
-                return None
+            
             base_seg = self.slots[self.base % self.size]
+            if base_seg is None:    # timed out or closed
+                return None
+            
             self.slots[self.base % self.size] = None # remove segment at base 
             self.base += 1
             self.cv.notify_all()

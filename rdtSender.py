@@ -74,7 +74,7 @@ class Sender:
         self.channelAddr = channelAddr
         self.protocol = protocol
 
-        self.buffer = RdtBuffer(config.WINDOW)
+        self.buffer = RdtBuffer(segment.checkWindow(protocol))
         self.deadline = None
         self.thread = None
         self.lock = threading.Lock()
@@ -126,6 +126,7 @@ class Sender:
                                 with self.lock:
                                     self.deadline = None
                                 self.buffer.close()
+                                break
                         elif seg.isAck:
                             self.buffer.setLimit(min(config.WINDOW, seg.rcvWin))
                             segment.traceRecv(seg, self.buffer.base, self.buffer.next, self.buffer.limit)
@@ -134,24 +135,37 @@ class Sender:
                             n = base + (seg.ackNum - base) % segment.space() # convert numAck to logical
                             if segment.inWindow(n, base, nxt-base):
                                 with self.lock:
-                                    for i in range(base, n+1):
-                                        self.buffer.markAcked(i)
-
-                                    if self.buffer.outstanding(): # Restart timer when base advances and something still outstanding
-                                        self.deadline = time.monotonic() + config.RTO_INIT
-                                    else: # Stop timer if window empty
-                                        self.deadline = None
+                                    if self.protocol == "gbn":  # gbn -> ack cumulatively
+                                        for i in range(base, n+1):
+                                            self.buffer.markAcked(i)
+                                        if self.buffer.outstanding(): # Restart timer when base advances and something still outstanding
+                                            self.deadline = time.monotonic() + config.RTO_INIT
+                                        else: # Stop timer if window empty
+                                            self.deadline = None
+                                    else:   #sr -> ack individually
+                                        self.buffer.get(n).deadline = None
+                                        self.buffer.markAcked(n)
                 
+                base, nxt = self.buffer.base, self.buffer.next
+                if self.protocol == "sr":
+                    # sr retransmission
+                    for i in range(base, nxt):
+                        seg = self.buffer.get(i)
+                        if seg.deadline and time.monotonic() >= seg.deadline:
+                            segment.traceTimeout(seg.seqNum, base, nxt)
+                            self.sock.sendto(seg.pack(), self.channelAddr)
+                            segment.traceSend(seg, base, nxt, self.buffer.limit)
+                            with self.lock:
+                                seg.deadline = time.monotonic() + config.RTO_INIT
+                            if i == base:
+                                #increment one attempt over all segements 
+                                self.tries += 1
+
                 with self.lock:
                     deadline = self.deadline
                 if deadline is not None and time.monotonic() >= deadline: # if time expired, retransmit [base, next)
-                    self.tries += 1
-                    if self.tries > MAX_TRIES:
-                        self.failed = "no reply from the receiver"
-                        self.buffer.close()
-                        break
-                    base, nxt = self.buffer.base, self.buffer.next
-                    if base < nxt:
+                    if base < nxt and self.protocol == "gbn":                    # gnb retransmission
+                        self.tries += 1
                         segment.traceTimeout(self.buffer.get(base).seqNum, base, nxt)
                         for i in range(base, nxt):
                             self.sock.sendto(self.buffer.get(i).pack(), self.channelAddr) # retransmit
@@ -169,7 +183,12 @@ class Sender:
                         with self.lock:
                             if not self.buffer.outstanding():
                                 self.deadline = None
-
+                
+                # Count limited amount of attempts before close              
+                if self.tries > MAX_TRIES:
+                    self.failed = "no reply from the receiver"
+                    self.buffer.close()
+                    break
 
         self.sock.settimeout(0.005)
         self.thread = threading.Thread(target=network_thread)
@@ -209,9 +228,10 @@ class Sender:
         segment.traceSend(seg, base, nxt, win)
 
         with self.lock:
-            if self.deadline is None:
+            if self.protocol == "sr":    # sr
+                seg.deadline = time.monotonic() + config.RTO_INIT
+            elif self.deadline is None:   # gnb
                 self.deadline = time.monotonic() + config.RTO_INIT
-
         return True
         
         #raise NotImplementedError
