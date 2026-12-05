@@ -18,6 +18,7 @@ import config
 import segment
 from segment import RDTSegment, RdtBuffer
 
+MAX_TRIES = 20  # timeouts in a row with nothing heard before giving up
 
 class Sender:
     """One direction of a connection, from the application into the channel.
@@ -26,6 +27,13 @@ class Sender:
     thread you start in start() owns the socket, receives acknowledgements and
     runs the retransmission timers. They share the window, so decide which lock
     protects which variable and write it down here -- you will be asked.
+    
+    ----
+    The buffer has its own lock in buffer.cv which protects the window (which segments are waiting for an ACK and how many are allowed)
+    
+    Our lock (self.lock) protects the retransmisssion timer. Both threads change it so they have to take turns. We also hold this lock when we first save the FIN
+    
+    The retry counter (tries) doesn't need a lock because only the network thread uses it
     """
 
     def __init__(self, sock, channelAddr, protocol):
@@ -70,6 +78,9 @@ class Sender:
         self.deadline = None
         self.thread = None
         self.lock = threading.Lock()
+        self.fin = None
+        self.tries = 0
+        self.failed = None
         #raise NotImplementedError
 
     def start(self):
@@ -93,10 +104,12 @@ class Sender:
                     data, addr = self.sock.recvfrom(65535)
                 except socket.timeout:
                     data = None
+                except ConnectionResetError:
+                    data = None
                 except OSError:
                     print("Idle timeout")
                     break
-
+                
                 if data is not None:
                     invalid_reason = RDTSegment.validate(data)
                     if invalid_reason == "checksum":
@@ -105,8 +118,17 @@ class Sender:
                         segment.traceDrop(int.from_bytes(data[4:8], "big"), invalid_reason)
                     else:
                         seg = RDTSegment.unpack(data)
+                        self.tries = 0
 
-                        if seg.isAck:
+                        if seg.isAck and seg.isFin:
+                            segment.traceRecv(seg, self.buffer.base, self.buffer.next, self.buffer.limit)
+                            if self.fin is not None and seg.ackNum == self.fin.seqNum:
+                                with self.lock:
+                                    self.deadline = None
+                                self.buffer.close()
+                        elif seg.isAck:
+                            self.buffer.setLimit(min(config.WINDOW, seg.rcvWin))
+                            segment.traceRecv(seg, self.buffer.base, self.buffer.next, self.buffer.limit)
                             base, nxt = self.buffer.base, self.buffer.next
                             # If n = ackNum is within [base, next), markAcked base through ackNum
                             n = base + (seg.ackNum - base) % segment.space() # convert numAck to logical
@@ -123,14 +145,30 @@ class Sender:
                 with self.lock:
                     deadline = self.deadline
                 if deadline is not None and time.monotonic() >= deadline: # if time expired, retransmit [base, next)
+                    self.tries += 1
+                    if self.tries > MAX_TRIES:
+                        self.failed = "no reply from the receiver"
+                        self.buffer.close()
+                        break
                     base, nxt = self.buffer.base, self.buffer.next
                     if base < nxt:
                         segment.traceTimeout(self.buffer.get(base).seqNum, base, nxt)
                         for i in range(base, nxt):
                             self.sock.sendto(self.buffer.get(i).pack(), self.channelAddr) # retransmit
-                            segment.traceSend(self.buffer.get(i), base, nxt, config.WINDOW)
+                            segment.traceSend(self.buffer.get(i), base, nxt, self.buffer.limit)
                         with self.lock:
                             self.deadline = time.monotonic() + config.RTO_INIT
+                    elif self.fin is not None:
+                        segment.traceTimeout(self.fin.seqNum, base, nxt)
+                        self.sock.sendto(self.fin.pack(), self.channelAddr)
+                        segment.traceSend(self.fin, base, nxt, self.buffer.limit)
+                        with self.lock:
+                            self.deadline = time.monotonic() + config.RTO_INIT
+                    else:
+                        #nothing to resend -> stop timer
+                        with self.lock:
+                            if not self.buffer.outstanding():
+                                self.deadline = None
 
 
         self.sock.settimeout(0.005)
@@ -155,12 +193,20 @@ class Sender:
             payload=payload
         )
 
-        accepted = self.buffer.putNext(seg)
-        if not accepted:
-            return False
+        accepted = self.buffer.putNext(seg, timeout=config.PERSIST)
+        while not accepted:
+            if self.buffer.closed:
+                return False
+            if self.buffer.outstanding() == 0:
+                #no ACK is coming -> probe
+                accepted = self.buffer.putNext(seg, force=True)
+            else:
+                #no ACK or timeout still pending
+                accepted = self.buffer.putNext(seg, timeout=config.PERSIST) 
 
+        base, nxt, win = self.buffer.base, self.buffer.next, self.buffer.limit
         self.sock.sendto(seg.pack(), self.channelAddr)
-        segment.traceSend(seg, self.buffer.base, self.buffer.next, config.WINDOW)
+        segment.traceSend(seg, base, nxt, win)
 
         with self.lock:
             if self.deadline is None:
@@ -176,7 +222,23 @@ class Sender:
         has been acknowledged. Return False if the connection could not be
         closed. Must return within a bounded time in either case.
         """
-        raise NotImplementedError
+        with self.buffer.cv:
+            self.buffer.cv.wait_for(
+                lambda: self.buffer.base == self.buffer.next or self.buffer.closed)
+        if self.buffer.closed:
+            return False
+
+        fin = RDTSegment(seqNum=segment.mask(self.buffer.next), flags=segment.FLAG_FIN)
+        with self.lock:
+            self.fin = fin
+            self.deadline = time.monotonic() + config.RTO_INIT
+        self.sock.sendto(fin.pack(), self.channelAddr)
+        segment.traceSend(fin, self.buffer.base, self.buffer.next, self.buffer.limit)
+
+        with self.buffer.cv:
+            self.buffer.cv.wait_for(lambda: self.buffer.closed)
+        return self.failed is None        
+        #raise NotImplementedError
 
 
 # ============================================================================

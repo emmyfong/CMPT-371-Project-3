@@ -334,7 +334,7 @@ class RdtBuffer:
             segment = self.cv.wait_for( # block until there is a segment
                 lambda: self.next - self.base > 0 or self.closed,
                 timeout)
-            if not segment or self.closed:
+            if self.next == self.base:
                 return None
             base_seg = self.slots[self.base % self.size]
             self.slots[self.base % self.size] = None # remove segment at base 
