@@ -18,6 +18,7 @@ import config
 import segment
 from segment import RDTSegment, RdtBuffer
 
+MAX_TRIES = 20  # timeouts in a row with nothing heard before giving up
 
 class Sender:
     """One direction of a connection, from the application into the channel.
@@ -70,6 +71,9 @@ class Sender:
         self.deadline = None
         self.thread = None
         self.lock = threading.Lock()
+        self.fin = None
+        self.tries = 0
+        self.failed = None
         #raise NotImplementedError
 
     def start(self):
@@ -93,10 +97,12 @@ class Sender:
                     data, addr = self.sock.recvfrom(65535)
                 except socket.timeout:
                     data = None
+                except ConnectionResetError:
+                    data = None
                 except OSError:
                     print("Idle timeout")
                     break
-
+                
                 if data is not None:
                     invalid_reason = RDTSegment.validate(data)
                     if invalid_reason == "checksum":
@@ -105,8 +111,15 @@ class Sender:
                         segment.traceDrop(int.from_bytes(data[4:8], "big"), invalid_reason)
                     else:
                         seg = RDTSegment.unpack(data)
+                        self.tries = 0
 
-                        if seg.isAck:
+                        if seg.isAck and seg.isFin:
+                            segment.traceRecv(seg, self.buffer.base, self.buffer.next, self.buffer.limit)
+                            if self.fin is not None and seg.ackNum == self.fin.seqNum:
+                                with self.lock:
+                                    self.deadline = None
+                                self.buffer.close()
+                        elif seg.isAck:
                             self.buffer.setLimit(min(config.WINDOW, seg.rcvWin))
                             segment.traceRecv(seg, self.buffer.base, self.buffer.next, self.buffer.limit)
                             base, nxt = self.buffer.base, self.buffer.next
@@ -125,12 +138,23 @@ class Sender:
                 with self.lock:
                     deadline = self.deadline
                 if deadline is not None and time.monotonic() >= deadline: # if time expired, retransmit [base, next)
+                    self.tries += 1
+                    if self.tries > MAX_TRIES:
+                        self.failed = "no reply from the receiver"
+                        self.buffer.close()
+                        break
                     base, nxt = self.buffer.base, self.buffer.next
                     if base < nxt:
                         segment.traceTimeout(self.buffer.get(base).seqNum, base, nxt)
                         for i in range(base, nxt):
                             self.sock.sendto(self.buffer.get(i).pack(), self.channelAddr) # retransmit
                             segment.traceSend(self.buffer.get(i), base, nxt, self.buffer.limit)
+                        with self.lock:
+                            self.deadline = time.monotonic() + config.RTO_INIT
+                    elif self.fin is not None:
+                        segment.traceTimeout(self.fin.seqNum, base, nxt)
+                        self.sock.sendto(self.fin.pack(), self.channelAddr)
+                        segment.traceSend(self.fin, base, nxt, self.buffer.limit)
                         with self.lock:
                             self.deadline = time.monotonic() + config.RTO_INIT
 
@@ -186,7 +210,23 @@ class Sender:
         has been acknowledged. Return False if the connection could not be
         closed. Must return within a bounded time in either case.
         """
-        raise NotImplementedError
+        with self.buffer.cv:
+            self.buffer.cv.wait_for(
+                lambda: self.buffer.base == self.buffer.next or self.buffer.closed)
+        if self.buffer.closed:
+            return False
+
+        fin = RDTSegment(seqNum=segment.mask(self.buffer.next), flags=segment.FLAG_FIN)
+        with self.lock:
+            self.fin = fin
+            self.deadline = time.monotonic() + config.RTO_INIT
+        self.sock.sendto(fin.pack(), self.channelAddr)
+        segment.traceSend(fin, self.buffer.base, self.buffer.next, self.buffer.limit)
+
+        with self.buffer.cv:
+            self.buffer.cv.wait_for(lambda: self.buffer.closed)
+        return self.failed is None        
+        #raise NotImplementedError
 
 
 # ============================================================================

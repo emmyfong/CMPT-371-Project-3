@@ -20,6 +20,7 @@ import config
 import segment
 from segment import RDTSegment, RdtBuffer
 
+LINGER = min(2.0, 10 * config.RTO_INIT)  # seconds to keep answering FINs
 
 class Receiver:
     """One direction of a connection, from the channel into the application.
@@ -55,6 +56,7 @@ class Receiver:
         self.protocol = protocol
 
         self.buffer = RdtBuffer(config.RCV_BUF)
+        self.lingerUntil = None
         
         #raise NotImplementedError
 
@@ -75,7 +77,7 @@ class Receiver:
         delivery outside the buffer's Condition and it stays survivable.
         """
         def network_thread():
-            while True:
+            while self.lingerUntil is None or time.monotonic() < self.lingerUntil:
                 try:
                     data, addr = self.sock.recvfrom(65535)
                 except socket.timeout:
@@ -93,10 +95,25 @@ class Receiver:
                     seg = RDTSegment.unpack(data)
                     segment.traceRecv(seg, self.buffer.base, self.buffer.next, self.buffer.freeSlots())
                     
+                    if seg.isFin:
+                        if seg.seqNum != segment.mask(self.buffer.firstEmpty()):
+                            segment.traceDrop(seg.seqNum, "window")
+                            continue
+                        self.buffer.close()
+                        finAck = RDTSegment(
+                            ackNum=seg.seqNum,
+                            flags=segment.FLAG_ACK | segment.FLAG_FIN,
+                            rcvWin=self.buffer.freeSlots()
+                        )
+                        self.sock.sendto(finAck.pack(), self.channelAddr)
+                        segment.traceSend(finAck, self.buffer.base, self.buffer.next, self.buffer.freeSlots())
+                        self.lingerUntil = time.monotonic() + LINGER
+                        continue                    
+                    
                     # A valid segment with seqNum == rcvBase: deliver the payload, 
                     # advance rcvBase,
                     rcvBase = self.buffer.firstEmpty()
-                    if seg.seqNum == segment.mask(rcvBase) and self.buffer.putSeqNum(seg, rcvBase):
+                    if not self.buffer.closed and seg.seqNum == segment.mask(rcvBase) and self.buffer.putSeqNum(seg, rcvBase):
                         rcvBase += 1
                     else:
                         segment.traceDrop(seg.seqNum,"window") # Trace duplicate
@@ -140,7 +157,8 @@ class Receiver:
         left to answer. Wait a bounded time, answer any further FIN, and only
         then return.
         """
-        raise NotImplementedError
+        self.thread.join()
+        return self.lingerUntil is not None
 
 
 # ============================================================================
