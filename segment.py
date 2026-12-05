@@ -175,7 +175,13 @@ def windowLimit(protocol):
     and the other needs half of it. Work out which, and why, before you write
     this: the reason is a question you will be asked.
     """
-    raise NotImplementedError
+    
+    if protocol == "sr":
+        return 1 << (config.SEQ_BITS - 1)
+    # if protocol == "gbn":
+    return (1 << config.SEQ_BITS) - 1
+    
+    # raise NotImplementedError
 
 
 # --- GIVEN WINDOW CHECK - do not modify ---
