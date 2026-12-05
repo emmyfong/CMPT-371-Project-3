@@ -27,6 +27,13 @@ class Sender:
     thread you start in start() owns the socket, receives acknowledgements and
     runs the retransmission timers. They share the window, so decide which lock
     protects which variable and write it down here -- you will be asked.
+    
+    ----
+    The buffer has its own lock in buffer.cv which protects the window (which segments are waiting for an ACK and how many are allowed)
+    
+    Our lock (self.lock) protects the retransmisssion timer. Both threads change it so they have to take turns. We also hold this lock when we first save the FIN
+    
+    The retry counter (tries) doesn't need a lock because only the network thread uses it
     """
 
     def __init__(self, sock, channelAddr, protocol):
