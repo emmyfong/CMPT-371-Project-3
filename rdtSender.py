@@ -86,14 +86,14 @@ class Sender:
         
         self.cwnd = 1
         self.ssthresh = config.WINDOW
-        self.rcWin = config.WINDOW
+        self.rcvWin = config.WINDOW
         self.dupAcks = 0
         self.setWindow()
         #raise NotImplementedError
 
     def setWindow(self):
         #window is the smallest of what protocol, receiver, and network allow
-        limit = min(config.WINDOW, self.rcWin)
+        limit = min(config.WINDOW, self.rcvWin)
         if self.protocol == "gbn":
             limit = min(limit, int(self.cwnd))
         self.buffer.setLimit(limit)
@@ -161,8 +161,8 @@ class Sender:
                                         else:
                                             self.cwnd += 1 / self.cwnd
                                         self.cwnd = min(self.cwnd, config.WINDOW)
-                                        self.setWindow()\
-                                            
+                                        self.setWindow()
+
                                         for i in range(base, n+1):
                                             self.buffer.markAcked(i)
                                         if self.buffer.outstanding(): # Restart timer when base advances and something still outstanding
@@ -202,17 +202,12 @@ class Sender:
                 with self.lock:
                     deadline = self.deadline
                 if deadline is not None and time.monotonic() >= deadline: # if time expired, retransmit [base, next)
-                    if base < nxt and self.protocol == "gbn":                    # gnb retransmission
+                    if base < nxt and self.protocol == "gbn":                    # gbn retransmission
                         self.tries += 1
-                        
-                        if base < nxt and self.protocol == "gbn":
-                            self.tries += 1
-                            self.ssthresh = max(MIN_SSTHRESH, self.cwnd / 2)
-                            self.cwnd = 1
-                            self.dupAcks = 0
-                            self.setWindow()
-                            segment.traceTimeout(self.buffer.get(base).seqNum, base, nxt)
-                        
+                        self.ssthresh = max(MIN_SSTHRESH, self.cwnd / 2)
+                        self.cwnd = 1
+                        self.dupAcks = 0
+                        self.setWindow()
                         segment.traceTimeout(self.buffer.get(base).seqNum, base, nxt)
                         for i in range(base, nxt):
                             self.sock.sendto(self.buffer.get(i).pack(), self.channelAddr) # retransmit
@@ -221,7 +216,7 @@ class Sender:
                             self.deadline = time.monotonic() + config.RTO_INIT
                     elif self.fin is not None:
                         self.tries += 1
-                        segment.traceTimeout(self.fin.seqNum, base, nxt, self.traceCwnd())
+                        segment.traceTimeout(self.fin.seqNum, base, nxt)
                         self.sock.sendto(self.fin.pack(), self.channelAddr)
                         segment.traceSend(self.fin, base, nxt, self.buffer.limit, self.traceCwnd())
                         with self.lock:
