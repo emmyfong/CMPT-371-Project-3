@@ -56,6 +56,7 @@ class Receiver:
         self.protocol = protocol
 
         self.buffer = RdtBuffer(config.RCV_BUF)
+        self.rcvWnd = segment.checkWindow(protocol)
         self.lingerUntil = None
         
         #raise NotImplementedError
@@ -112,21 +113,45 @@ class Receiver:
                     
                     # A valid segment with seqNum == rcvBase: deliver the payload, 
                     # advance rcvBase,
-                    rcvBase = self.buffer.firstEmpty()
-                    if not self.buffer.closed and seg.seqNum == segment.mask(rcvBase) and self.buffer.putSeqNum(seg, rcvBase):
-                        rcvBase += 1
-                    else:
-                        segment.traceDrop(seg.seqNum,"window") # Trace duplicate
-                    # and send an ACK with ackNum = rcvBase - 1. If rcvBase still 0, send no ACK
-                    if rcvBase > 0:
+                    if self.protocol == "gbn":
+                        rcvBase = self.buffer.firstEmpty()
+                        if not self.buffer.closed and seg.seqNum == segment.mask(rcvBase) and self.buffer.putSeqNum(seg, rcvBase):
+                            rcvBase += 1
+                        else:
+                            segment.traceDrop(seg.seqNum,"window") # Trace duplicate
+                        # and send an ACK with ackNum = rcvBase - 1. If rcvBase still 0, send no ACK
+                        if rcvBase > 0:
+                            ack = RDTSegment(
+                                ackNum=segment.mask(rcvBase - 1),
+                                flags=segment.FLAG_ACK,
+                                rcvWin=self.buffer.freeSlots()
+                            )
+                            self.sock.sendto(ack.pack(), self.channelAddr)
+                            segment.traceSend(ack, self.buffer.base, self.buffer.next, self.buffer.freeSlots())
+                    else: # sr
+                        rcvBase = self.buffer.firstEmpty()
+                        prevWnd = min(rcvBase, self.rcvWnd)
+                        
+                        if segment.inWindow(seg.seqNum, rcvBase, self.rcvWnd):  # [rcvBase, rcvBase + N)
+                            n = rcvBase + (seg.seqNum - rcvBase) % segment.space()        ## convert numAck to logical            
+                            if not self.buffer.putSeqNum(seg, n):
+                                segment.traceDrop(seg.seqNum, "window") 
+                                if self.buffer.get(n) is None:
+                                    continue    # slot occupied, don't ack
+                        elif segment.inWindow(seg.seqNum, rcvBase - prevWnd, prevWnd):  # [rcvBase - N, rcvBase)
+                            segment.traceDrop(seg.seqNum, "dup")
+                        else:   # Anything else: discard silently, send nothing
+                            segment.traceDrop(seg.seqNum, "window")
+                            continue
+                        
                         ack = RDTSegment(
-                            ackNum=segment.mask(rcvBase - 1),
+                            ackNum=segment.mask(seg.seqNum),
                             flags=segment.FLAG_ACK,
                             rcvWin=self.buffer.freeSlots()
                         )
                         self.sock.sendto(ack.pack(), self.channelAddr)
                         segment.traceSend(ack, self.buffer.base, self.buffer.next, self.buffer.freeSlots())
-
+                            
         self.sock.settimeout(0.005)
         self.thread = threading.Thread(target=network_thread)
         self.thread.start()
@@ -144,7 +169,7 @@ class Receiver:
         if seg is None:
             return None
         
-        segment.traceDeliver(seg.seqNum, seg.length)
+        segment.traceDeliver(self.buffer.base - 1, seg.length)
         return seg.payload
         #raise NotImplementedError
 
