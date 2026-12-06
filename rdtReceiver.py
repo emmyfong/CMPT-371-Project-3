@@ -136,6 +136,8 @@ class Receiver:
                             n = rcvBase + (seg.seqNum - rcvBase) % segment.space()        ## convert numAck to logical            
                             if not self.buffer.putSeqNum(seg, n):
                                 segment.traceDrop(seg.seqNum, "window") 
+                                if self.buffer.get(n) is None:
+                                    continue    # slot occupied, don't ack
                         elif segment.inWindow(seg.seqNum, rcvBase - prevWnd, prevWnd):  # [rcvBase - N, rcvBase)
                             segment.traceDrop(seg.seqNum, "dup")
                         else:   # Anything else: discard silently, send nothing
