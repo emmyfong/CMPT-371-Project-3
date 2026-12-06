@@ -173,6 +173,7 @@ class Sender:
                         with self.lock:
                             self.deadline = time.monotonic() + config.RTO_INIT
                     elif self.fin is not None:
+                        self.tries += 1
                         segment.traceTimeout(self.fin.seqNum, base, nxt)
                         self.sock.sendto(self.fin.pack(), self.channelAddr)
                         segment.traceSend(self.fin, base, nxt, self.buffer.limit)
